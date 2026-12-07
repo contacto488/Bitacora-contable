@@ -38,7 +38,7 @@ const { useState, useEffect, useRef } = React;
 // ===================== CONSTANTES =====================
 const ADMIN_PWD_DEFAULT = "contable2026";
 const RECOVERY_DEFAULT = "TRIBU-CONTABLE";
-const APP_VERSION = "v2026-10-10 · EDITABLE-22"; // sello de versión — si no ves este número, estás en una versión vieja (caché)
+const APP_VERSION = "v2026-12-07 · EDITABLE-23"; // sello de versión — si no ves este número, estás en una versión vieja (caché)
 // Rutas de datos + caché local. La app arranca al instante desde localStorage y usa Firebase si está disponible
 // (así funciona también abriendo el archivo localmente, sin quedarse en "Cargando").
 const DBPATHS = { config:"edit/config", registros:"edit/registros", cierres:"edit/cierres" };
@@ -191,6 +191,12 @@ function fechaRecordatorio(t, ym){
 }
 function initials(n){ if(!n) return "?"; return n.split(" ").map(function(w){return w[0];}).join("").slice(0,2).toUpperCase(); }
 function ultimoDia(ym){ var y=+ym.slice(0,4),m=+ym.slice(5,7); return new Date(y,m,0).getDate(); }
+function pad2(n){ n=+n; return (n<10?"0":"")+n; }
+function sumarDiasISO(ymd, n){ var p=String(ymd).split("-"); var d=new Date(+p[0],(+p[1])-1,+p[2]); d.setDate(d.getDate()+(+n||0)); return d.getFullYear()+"-"+pad2(d.getMonth()+1)+"-"+pad2(d.getDate()); }
+function prevYM(ym){ var y=+ym.slice(0,4),m=+ym.slice(5,7); var d=new Date(y,m-2,1); return d.getFullYear()+"-"+pad2(d.getMonth()+1); }
+function fechaCorta(ymd){ var p=String(ymd).split("-"); if(p.length<3) return ymd; return (+p[2])+" de "+MES_LARGO[(+p[1])-1]; }
+// Días de gracia para marcar quincenales/mensuales después de su fecha (incluye cruce de mes). Configurable; por defecto 10.
+function graciaDe(config){ var g=(config&&config.graciaDias); g=(g==null?10:parseInt(g,10)); if(isNaN(g)||g<0) g=0; if(g>60) g=60; return g; }
 function mesesRecientes(n){ var arr=[]; var d=new Date(); for(var i=0;i<n;i++){ var dd=new Date(d.getFullYear(),d.getMonth()-i,1); arr.push(dd.toISOString().slice(0,7)); } return arr; }
 // ----- Caché local acotada: guardar en el equipo solo los últimos N meses (la nube conserva todo) -----
 function ymDeSlot(slot){ var m=/^(\d{4}-\d{2})(?:$|[-_])/.exec(String(slot||"")); return m?m[1]:null; } // diario/semanal/quincenal/mensual/ocasional -> YYYY-MM ; bimestral/semestral -> null (no se poda)
@@ -564,7 +570,7 @@ function App(){
   var [bitAdmin,setBitAdmin]=useState(false);
 
   useEffect(function(){
-    var defc={estructura:JSON.parse(JSON.stringify(ESTRUCTURA_DEFAULT)), cargos:CARGOS_DEFAULT, areas:AREAS_DEFAULT, bono:BONO_DEFAULT, semaforo:SEMAFORO_DEFAULT, passwords:{}, festivos:{}, ausencias:{}, sabadosLaborales:{}, sabadosNoLaborales:{}, recoveryCode:RECOVERY_DEFAULT, horario:{inicio:"08:00",fin:"18:00"}};
+    var defc={estructura:JSON.parse(JSON.stringify(ESTRUCTURA_DEFAULT)), cargos:CARGOS_DEFAULT, areas:AREAS_DEFAULT, bono:BONO_DEFAULT, semaforo:SEMAFORO_DEFAULT, passwords:{}, festivos:{}, ausencias:{}, sabadosLaborales:{}, sabadosNoLaborales:{}, recoveryCode:RECOVERY_DEFAULT, horario:{inicio:"08:00",fin:"18:00"}, graciaDias:10};
     // 1) Arranque inmediato: caché local si existe, si no los valores por defecto (nunca se queda en "Cargando").
     setConfig(lsGet("config")||defc);
     var lr=lsGet("registros"); if(lr){ lr=podarRegistros(lr,MESES_EN_VIVO); setRegistros(lr); lsSet("registros",lr); } // limpia cualquier caché local vieja
@@ -598,7 +604,7 @@ function App(){
   },[]);
 
   if(!ready || !config) return <div style={{textAlign:"center",padding:"80px 20px",color:"#64748b"}}>Cargando Bitácora Contable…</div>;
-  var cfg=Object.assign({cargos:CARGOS_DEFAULT,bono:BONO_DEFAULT,semaforo:SEMAFORO_DEFAULT,passwords:{},festivos:{},ausencias:{},sabadosLaborales:{},sabadosNoLaborales:{},recoveryCode:RECOVERY_DEFAULT,horario:{inicio:"08:00",fin:"18:00"}}, config);
+  var cfg=Object.assign({cargos:CARGOS_DEFAULT,bono:BONO_DEFAULT,semaforo:SEMAFORO_DEFAULT,passwords:{},festivos:{},ausencias:{},sabadosLaborales:{},sabadosNoLaborales:{},recoveryCode:RECOVERY_DEFAULT,horario:{inicio:"08:00",fin:"18:00"},graciaDias:10}, config);
   if(!cfg.bono) cfg.bono=BONO_DEFAULT; if(!cfg.semaforo) cfg.semaforo=SEMAFORO_DEFAULT; if(!cfg.areas || !cfg.areas.length) cfg.areas=AREAS_DEFAULT; cfg.festivos=Object.assign({},FESTIVOS_DEFAULT,cfg.festivos||{}); if(!cfg.ausencias) cfg.ausencias={};
   if(!cfg.estructura) cfg.estructura=JSON.parse(JSON.stringify(ESTRUCTURA_DEFAULT));
   cfg.cargos=cargosDesdeEstructura(cfg.estructura);
@@ -742,27 +748,76 @@ function Bitacora(props){
   var hora=horarioCfg(cfg); var horaOk=dentroDeHorario(cfg);
   // ¿se puede marcar esta casilla? Admin: cualquier día. Auxiliar: solo la ocurrencia actual (hoy / periodo actual) y dentro del horario.
   // Día del mes en que se habilita una ocurrencia (si la actividad tiene día estipulado). null = sin bloqueo.
-  function diaEstipulado(t, frec, oKey){
+  function diaEstipuladoYM(t, frec, oKey, ymT){
     if(!t) return null;
     // Fecha específica (mes + día): el botón se habilita solo ese día, dentro de su mes.
-    if(t.fechaLimite && t.fechaLimite.slice(0,7)===ym && frec!=="Quincenal") return +t.fechaLimite.slice(8,10);
+    if(t.fechaLimite && String(t.fechaLimite).slice(0,7)===ymT && frec!=="Quincenal") return +String(t.fechaLimite).slice(8,10);
     var dias=(t.dias||[]);          // Días: día(s) del mes que se repiten cada mes (sin mes específico)
     if(!dias.length) return null;
     if(frec==="Quincenal"){
-      if(oKey===ym+"_Q1") return dias[0];
-      if(oKey===ym+"_Q2") return (dias[1]!=null?dias[1]:dias[0]);
+      if(oKey===ymT+"_Q1") return dias[0];
+      if(oKey===ymT+"_Q2") return (dias[1]!=null?dias[1]:dias[0]);
       return dias[0];
     }
     return dias[0];
+  }
+  function diaEstipulado(t, frec, oKey){ return diaEstipuladoYM(t, frec, oKey, ym); }
+  // Ventana [desde, hasta] (YYYY-MM-DD) en que el auxiliar puede marcar una ocurrencia quincenal/mensual.
+  // Incluye los días de gracia tras el vencimiento, por lo que puede extenderse al mes siguiente.
+  function ventanaYM(t, frec, oKey, ymT){
+    var g=graciaDe(cfg);
+    var de=diaEstipuladoYM(t, frec, oKey, ymT);
+    if(de!=null){ var dd=Math.min(de, ultimoDia(ymT)); var due=ymT+"-"+pad2(dd); return [due, sumarDiasISO(due, g)]; }
+    if(frec==="Quincenal"){
+      if(oKey===ymT+"_Q1") return [ymT+"-01", sumarDiasISO(ymT+"-15", g)];
+      if(oKey===ymT+"_Q2") return [ymT+"-16", sumarDiasISO(ymT+"-"+pad2(ultimoDia(ymT)), g)];
+      return null;
+    }
+    if(frec==="Mensual"){ return [ymT+"-01", sumarDiasISO(ymT+"-"+pad2(ultimoDia(ymT)), g)]; }
+    return null;
   }
   function editable(o, frec, t){
     if(bloqueado) return false;
     if(esAdmin) return true;
     if(!horaOk) return false;
-    var de=diaEstipulado(t, frec, o.key);          // bloqueo por día estipulado
+    if(frec==="Quincenal" || frec==="Mensual"){
+      var w=ventanaYM(t, frec, o.key, ym); if(!w) return false;
+      var h=hoyStr(); return h>=w[0] && h<=w[1];   // período actual + gracia (puede cruzar el mes)
+    }
+    var de=diaEstipulado(t, frec, o.key);          // bloqueo por día estipulado (diario/semanal/ocasional)
     if(de!=null){ var hy=hoyStr(); return hy.slice(0,7)===ym && (+hy.slice(8,10))===de; }
     if(frec==="Diario") return !!o.hoy;
     return o.key===slotActualKey(frec, hoyStr());
+  }
+  // Texto para el tooltip cuando la casilla no es marcable.
+  function motivo(o, frec, t){
+    if(esAdmin) return "";
+    if(bloqueado) return " · mes cerrado";
+    if(frec==="Quincenal" || frec==="Mensual"){
+      var w=ventanaYM(t, frec, o.key, ym); var h=hoyStr();
+      if(w){ if(h<w[0]) return " · se habilita el "+fechaCorta(w[0]); if(h>w[1]) return " · plazo vencido ("+fechaCorta(w[1])+")"; }
+      return "";
+    }
+    var de=diaEstipulado(t, frec, o.key);
+    if(de!=null) return " · se habilita el día "+de;
+    return " · solo lectura";
+  }
+  // Pendientes (sin marcar) de un mes que todavía están dentro de la ventana de gracia hoy.
+  function pendientesEnGracia(ymT){
+    var h=hoyStr(), out=[];
+    var cT=(props.cierres[ymT] && props.cierres[ymT][cargo.id])||null;
+    if(cT && cT.bloqueado) return out;              // mes cerrado y validado: nada por marcar
+    cargo.tareas.forEach(function(t){
+      if(t.frec!=="Quincenal" && t.frec!=="Mensual") return;
+      ocurrencias(t.frec, ymT, cargo.id, cfg).forEach(function(o){
+        var w=ventanaYM(t, t.frec, o.key, ymT); if(!w) return;
+        if(!(h>=w[0] && h<=w[1])) return;           // solo lo que sigue marcable hoy
+        var fk=frecKey(t.frec);
+        var done=reg[fk]&&reg[fk][o.key]&&reg[fk][o.key][t.cod]&&reg[fk][o.key][t.cod].done;
+        if(!done) out.push({cod:t.cod, nom:t.nom, label:o.label, lim:w[1]});
+      });
+    });
+    return out;
   }
 
   var res=calcCumplimientoMes(cargo, reg, ym, cfg);
@@ -773,6 +828,12 @@ function Bitacora(props){
 
   var au=ausenciaDe(cargo.id, fecha, cfg);
   var festivo=esFestivo(fecha, cfg);
+
+  // Pendientes rezagados (quincenal/mensual) que todavía se pueden marcar hoy por la ventana de gracia.
+  var ymHoy=hoyMes(), ymAnt=prevYM(ymHoy);
+  var pendAnt = (!esAdmin && ym===ymHoy) ? pendientesEnGracia(ymAnt) : [];      // viendo el mes actual: avisar de los del mes anterior
+  var pendVisto = (!esAdmin && ym!==ymHoy) ? pendientesEnGracia(ym) : [];       // viendo un mes anterior: confirmar el plazo
+  var limVisto = pendVisto.length ? pendVisto.map(function(p){return p.lim;}).sort()[pendVisto.length-1] : null;
 
   // guardar cualquier ocurrencia (casilla) de cualquier frecuencia
   function setDato(fk, key, cod, campo, val){
@@ -827,13 +888,30 @@ function Bitacora(props){
             ? <div style={{background:"#f0fdf4",border:"1px solid #bbf7d0",color:"#15803d",borderRadius:10,padding:"8px 12px",fontSize:12,fontWeight:700,marginBottom:12}}>🕐 Horario de marcación abierto ({hora.inicio}–{hora.fin}). Marca las tareas de hoy; solo puedes marcar el día actual.</div>
             : <div style={{background:"#fffbeb",border:"1px solid #fde68a",color:"#b45309",borderRadius:10,padding:"8px 12px",fontSize:12,fontWeight:700,marginBottom:12}}>🕐 Fuera del horario de marcación ({hora.inicio}–{hora.fin}). Lo que no se marcó queda como no realizado. Si hubo un error, avisa al administrador para corregirlo.</div>)}
 
+      {pendAnt.length>0 && (
+        <div style={{background:"#fff7ed",border:"1.5px solid #fdba74",borderRadius:12,padding:"10px 13px",marginBottom:12}}>
+          <div style={{fontSize:12.5,fontWeight:800,color:"#9a3412",marginBottom:4}}>⏳ Tienes {pendAnt.length} pendiente{pendAnt.length>1?"s":""} de {nombreMes(ymAnt)} que aún puedes marcar</div>
+          <div style={{fontSize:11.5,color:"#9a3412",marginBottom:8,lineHeight:1.4}}>Son actividades quincenales o mensuales de {nombreMes(ymAnt)} que se terminan en estos días. El plazo vence el {fechaCorta(pendAnt.map(function(p){return p.lim;}).sort()[pendAnt.length-1])}.</div>
+          <button onClick={function(){ setFecha(ymAnt+"-"+pad2(ultimoDia(ymAnt))); }} style={{padding:"7px 12px",borderRadius:9,border:"none",background:"#ea580c",color:"#fff",fontWeight:800,fontSize:12,cursor:"pointer"}}>Ir a {nombreMes(ymAnt)} →</button>
+        </div>
+      )}
+      {ym!==ymHoy && (
+        <div style={{background:"#eff6ff",border:"1.5px solid #bfdbfe",borderRadius:12,padding:"10px 13px",marginBottom:12}}>
+          <div style={{fontSize:12.5,fontWeight:800,color:"#1d4ed8",marginBottom:4}}>📅 Estás viendo {nombreMes(ym)} (mes anterior)</div>
+          {pendVisto.length>0
+            ? <div style={{fontSize:11.5,color:"#1e40af",marginBottom:8,lineHeight:1.4}}>Tienes {pendVisto.length} pendiente{pendVisto.length>1?"s":""} aquí; puedes marcarlas hasta el {fechaCorta(limVisto)}.</div>
+            : <div style={{fontSize:11.5,color:"#1e40af",marginBottom:8,lineHeight:1.4}}>Ya no hay pendientes de este mes dentro del plazo de gracia.</div>}
+          <button onClick={function(){ setFecha(hoyStr()); }} style={{padding:"7px 12px",borderRadius:9,border:"1.5px solid #3b82f6",background:"#fff",color:"#1d4ed8",fontWeight:800,fontSize:12,cursor:"pointer"}}>← Volver a hoy</button>
+        </div>
+      )}
+
       {/* TAREAS CON CASILLAS (una por cada vez que se hace en el mes) */}
       {FRECUENCIAS.filter(function(f){return porFrec[f];}).map(function(f){
         var emoji = f==="Diario"?"📅":"📆";
         var sub = f==="Diario"?"una casilla por día hábil":f==="Semanal"?"4 veces en el mes":f==="Quincenal"?"2 veces en el mes":"1 vez";
         return (
           <div key={f} style={{marginBottom:14}}>
-            <div style={{fontSize:12,fontWeight:800,color:"#475569",textTransform:"uppercase",letterSpacing:"0.05em",marginBottom:6}}>{emoji} {f} <span style={{color:"#94a3b8",fontWeight:600}}>· {sub}, marca cada vez que la hagas</span></div>
+            <div style={{fontSize:12,fontWeight:800,color:"#475569",textTransform:"uppercase",letterSpacing:"0.05em",marginBottom:6}}>{emoji} {f} <span style={{color:"#94a3b8",fontWeight:600}}>· {sub}, marca cada vez que la hagas</span>{(f==="Quincenal"||f==="Mensual") && <span style={{color:"#ea580c",fontWeight:700,textTransform:"none"}}> · {graciaDe(cfg)} días de gracia para marcar</span>}</div>
             <div style={{display:"flex",flexDirection:"column",gap:7}}>
               {porFrec[f].map(function(t){
                 var r=tareaPct(t,reg,ym,cfg,cargo.id);
@@ -868,8 +946,7 @@ function Bitacora(props){
                           return <button key={o.key} disabled title={o.key+" · ausencia justificada (cuenta medio)"} style={{minWidth:ancho,height:30,borderRadius:7,border:"2px solid #3b82f6",background:"#dbeafe",color:"#1d4ed8",fontWeight:800,fontSize:11,cursor:"not-allowed",padding:"0 5px"}}>½ {o.label}</button>;
                         }
                         var puede=editable(o,f,t);
-                        var deLock=(!esAdmin)?diaEstipulado(t,f,o.key):null;
-                        return <button key={o.key} onClick={function(){ if(puede) setDato(r.fk,o.key,t.cod,"done",!done); }} disabled={!puede} title={o.key+(puede?"":(deLock!=null?" · se habilita el día "+deLock:" · solo lectura"))}
+                        return <button key={o.key} onClick={function(){ if(puede) setDato(r.fk,o.key,t.cod,"done",!done); }} disabled={!puede} title={o.key+(puede?"":motivo(o,f,t))}
                           style={{minWidth:ancho,height:30,borderRadius:7,border:"2px solid "+(done?"#16a34a":(puede&&esHoy)?"#3b82f6":"#cbd5e1"),background:done?"#16a34a":(puede&&esHoy)?"#eff6ff":(puede?"#fff":"#f8fafc"),color:done?"#fff":(puede&&esHoy)?"#1d4ed8":(puede?"#64748b":"#cbd5e1"),opacity:(!puede&&!done)?0.75:1,fontWeight:800,fontSize:11,cursor:puede?"pointer":"not-allowed",padding:"0 5px"}}>
                           {done?"✓ ":""}{o.label}
                         </button>;
@@ -1528,6 +1605,7 @@ function PanelConfig(props){
   function setBono(k,v){ props.guardar(Object.assign({},cfg,{bono:Object.assign({},cfg.bono,(function(){var o={};o[k]=Number(v);return o;})())})); }
   function setAdminPwd(v){ var np=Object.assign({},cfg.passwords||{}); if(v) np.__admin__=v; else delete np.__admin__; props.guardar(Object.assign({},cfg,{passwords:np})); }
   function setHorario(k,v){ var h=Object.assign({inicio:"08:00",fin:"18:00"},cfg.horario||{}); h[k]=v; props.guardar(Object.assign({},cfg,{horario:h})); }
+  function setGracia(v){ var g=parseInt(v,10); if(isNaN(g)||g<0) g=0; if(g>60) g=60; props.guardar(Object.assign({},cfg,{graciaDias:g})); }
   var hCfg=horarioCfg(cfg);
   var fileRef=useRef(null);
   function exportarConfig(){ var blob=new Blob([JSON.stringify(cfg,null,2)],{type:"application/json"}); var url=URL.createObjectURL(blob); var a=document.createElement("a"); a.href=url; a.download="Respaldo_Bitacora_Contable_"+hoyStr()+".json"; document.body.appendChild(a); a.click(); setTimeout(function(){document.body.removeChild(a);URL.revokeObjectURL(url);},150); }
@@ -1555,6 +1633,14 @@ function PanelConfig(props){
           <input type="time" value={hCfg.inicio} onChange={function(e){setHorario("inicio",e.target.value);}} style={{padding:"7px 9px",borderRadius:8,border:"1.5px solid #e2e8f0",fontWeight:700,fontSize:13}}/>
           <span style={{fontSize:12,color:"#475569",fontWeight:700}}>hasta</span>
           <input type="time" value={hCfg.fin} onChange={function(e){setHorario("fin",e.target.value);}} style={{padding:"7px 9px",borderRadius:8,border:"1.5px solid #e2e8f0",fontWeight:700,fontSize:13}}/>
+        </div>
+      </div>
+      <div style={{background:"#fff",border:"1px solid #e2e8f0",borderRadius:14,padding:16}}>
+        <div style={{fontSize:13,fontWeight:800,marginBottom:4}}>⏳ Días de gracia (quincenales y mensuales)</div>
+        <div style={{fontSize:11,color:"#64748b",marginBottom:10,lineHeight:1.4}}>Días que una actividad <b>quincenal</b> o <b>mensual</b> sigue marcable después de su fecha, <b>incluso si ya cambió el mes</b> (p. ej., la quincena del 30 que se termina el 7 del mes siguiente). El auxiliar ve un aviso con lo pendiente y puede marcarlo dentro de este plazo. Pasado el plazo —o si el líder cierra el mes— se bloquea. No afecta lo diario ni los pesos.</div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <input type="number" min="0" max="60" value={graciaDe(cfg)} onChange={function(e){setGracia(e.target.value);}} style={inp}/>
+          <span style={{fontSize:12,color:"#475569",fontWeight:700}}>días (sugerido: 10)</span>
         </div>
       </div>
       <div style={{background:"#fff",border:"1px solid #e2e8f0",borderRadius:14,padding:16}}>
